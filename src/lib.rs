@@ -1,3 +1,3 @@
-pub use kv::KvStore;
+pub use kv::{KvStore,Result};
 
 mod kv;
