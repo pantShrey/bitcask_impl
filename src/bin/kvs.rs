@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
-use std::process::exit;
+use kvs::{KvError, KvStore, Result};
+use std::{env::current_dir, process::exit};
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
 struct Cli {
@@ -16,21 +17,29 @@ enum Commands {
     Rm { key: String },
 }
 
-fn main() {
+fn main() -> Result<()> {
     let cli = Cli::parse();
+    let mut store = KvStore::open(current_dir()?)?;
 
-    match &cli.command {
-        Commands::Get { key: _ } => {
-            eprintln!("unimplemented");
-            exit(1);
+    match cli.command {
+        Commands::Set { key, value } => {
+            store.set(key, value)?;
         }
-        Commands::Set { key: _, value: _ } => {
-            eprintln!("unimplemented");
-            exit(1);
+        Commands::Get { key } => {
+            if let Some(value) = store.get(key)? {
+                println!("{}", value);
+            } else {
+                println!("Key not found");
+            }
         }
-        Commands::Rm { key: _ } => {
-            eprintln!("unimplemented");
-            exit(1);
-        }
+        Commands::Rm { key } => match store.remove(key) {
+            Ok(()) => {}
+            Err(KvError::KeyNotFound) => {
+                print!("Key not found");
+                exit(1);
+            }
+            Err(e) => return Err(e),
+        },
     }
+    Ok(())
 }
