@@ -1,54 +1,71 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    fs::{File, OpenOptions, create_dir_all},
-    io::{BufReader, BufWriter, Seek, Write},
+    ffi::OsStr,
+    fs::{File, OpenOptions, create_dir_all, read_dir},
+    io::{BufReader, BufWriter, Seek, SeekFrom, Write},
+    ops::Range,
     path::PathBuf,
 };
 use thiserror::Error;
 
 pub struct KvStore {
-    store: HashMap<String, u64>,
+    store: HashMap<String, LogPointer>,
     writer: BufWriter<File>,
-    reader: BufReader<File>,
+    readers: HashMap<u64, BufReader<File>>,
+    current_generation: u64,
+    path: PathBuf,
+    stale_bytes: u64,
 }
 impl KvStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<KvStore> {
         let path = path.into();
         create_dir_all(&path)?;
-        let kvpath = &path.join("kvs.log");
-        let mut writer = BufWriter::new(OpenOptions::new().create(true).append(true).open(kvpath)?);
-        writer.seek(std::io::SeekFrom::End(0))?;
-        let reader = BufReader::new(File::open(kvpath)?);
-        let mut stream = serde_json::Deserializer::from_reader(reader).into_iter::<Command>();
-        let mut store: HashMap<String, u64> = HashMap::new();
-        let mut pos = stream.byte_offset();
-        while let Some(res) = stream.next() {
-            let command = res?;
-            match command {
-                Command::Set { key, value: _ } => {
-                    store.insert(key, pos as u64);
-                }
-                Command::Rm { key } => {
-                    store.remove(&key);
-                }
-            }
-            pos = stream.byte_offset();
+        let mut store = HashMap::new();
+        let mut readers = HashMap::new();
+        let mut stale_bytes = 0;
+        let log_generations = KvStore::get_logs_sorted(&path)?;
+        for &generation in &log_generations {
+            let log_path = path.join(format!("{}.log", generation));
+            let mut reader = BufReader::new(File::open(&log_path)?);
+            stale_bytes += KvStore::load(&mut reader, &mut store, generation)?;
+            readers.insert(generation, reader);
         }
+        let current_generation = *log_generations.last().unwrap_or(&1);
+        let log_path = path.join(format!("{}.log", current_generation));
+        let mut writer = BufWriter::new(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)?,
+        );
+        writer.seek(SeekFrom::End(0))?;
+        if let std::collections::hash_map::Entry::Vacant(e) = readers.entry(current_generation) {
+            let reader = BufReader::new(File::open(&log_path)?);
+            e.insert(reader);
+        }
+
         Ok(KvStore {
             store,
             writer,
-            reader: BufReader::new(File::open(kvpath)?),
+            readers,
+            current_generation,
+            path,
+            stale_bytes,
         })
     }
     pub fn get(&mut self, key: String) -> Result<Option<String>> {
-        let offset = match self.store.get(&key) {
-            Some(pos) => *pos,
+        let log_pointer = match self.store.get(&key) {
+            Some(log_ptr) => log_ptr,
             None => return Ok(None),
         };
-        self.reader.seek(std::io::SeekFrom::Start(offset))?;
-        let mut stream =
-            serde_json::Deserializer::from_reader(&mut self.reader).into_iter::<Command>();
+        let reader = self
+            .readers
+            .get_mut(&log_pointer.generation)
+            .ok_or(KvError::KeyNotFound)?;
+
+        reader.seek(std::io::SeekFrom::Start(log_pointer.offset))?;
+        let mut stream = serde_json::Deserializer::from_reader(reader).into_iter::<Command>();
         if let Some(result) = stream.next() {
             let cmd = result?;
             match cmd {
@@ -67,21 +84,103 @@ impl KvStore {
         let offset = self.writer.stream_position()?;
         serde_json::to_writer(&mut self.writer, &cmd)?;
         self.writer.flush()?;
-        self.store.insert(key, offset);
+        let end_pos = self.writer.stream_position()?;
+        if let Some(old_pointer) = self
+            .store
+            .insert(key, (self.current_generation, (offset..end_pos)).into())
+        {
+            self.stale_bytes += old_pointer.len;
+        };
+
+        if end_pos > 1024 * 1024 {
+            self.create_new_log()?;
+        }
         Ok(())
     }
     pub fn remove(&mut self, key: String) -> Result<()> {
         let cmd = Command::Rm { key: key.clone() };
         if self.store.contains_key(&key) {
+            let init_pos = self.writer.stream_position()?;
             serde_json::to_writer(&mut self.writer, &cmd)?;
             self.writer.flush()?;
-            self.store.remove(&key);
+            let end_pos = self.writer.stream_position()?;
+            if let Some(old_pointer) = self.store.remove(&key) {
+                self.stale_bytes += old_pointer.len + end_pos - init_pos;
+            }
             Ok(())
         } else {
             Err(KvError::KeyNotFound)
         }
     }
 }
+
+impl KvStore {
+    fn get_logs_sorted(path: &PathBuf) -> Result<Vec<u64>> {
+        let mut logs: Vec<u64> = read_dir(&path)?
+            .flat_map(|res| -> Result<PathBuf> { Ok(res?.path()) })
+            .filter(|file| file.is_file() && file.extension() == Some("log".as_ref()))
+            .flat_map(|file| {
+                file.file_name()
+                    .and_then(OsStr::to_str)
+                    .map(|s| s.trim_end_matches(".log"))
+                    .map(str::parse::<u64>)
+            })
+            .flatten()
+            .collect();
+        logs.sort_unstable(); //less memory
+        Ok(logs)
+    }
+
+    fn load(
+        reader: &mut BufReader<File>,
+        store: &mut HashMap<String, LogPointer>,
+        generation: u64,
+    ) -> Result<u64> {
+        let mut stale_bytes: u64 = 0;
+        let mut pos: u64 = reader.seek(SeekFrom::Start(0))?;
+
+        let mut stream = serde_json::Deserializer::from_reader(reader).into_iter::<Command>();
+        while let Some(json) = stream.next() {
+            let cmd = json?;
+            let offset = stream.byte_offset() as u64;
+            match cmd {
+                Command::Set { key, .. } => {
+                    if let Some(stale_pointer) = store.insert(key, (generation, pos..offset).into())
+                    {
+                        stale_bytes += stale_pointer.len;
+                    }
+                }
+                Command::Rm { key } => {
+                    if let Some(stale_pointer) = store.remove(&key) {
+                        stale_bytes += stale_pointer.len;
+                    }
+                    stale_bytes += offset - pos; //remove itself is stale
+                }
+            }
+
+            pos = offset;
+        }
+
+        Ok(stale_bytes)
+    }
+
+    fn create_new_log(&mut self) -> Result<()> {
+        self.current_generation += 1;
+        let log_path = self.path.join(format!("{}.log", self.current_generation));
+        self.writer = BufWriter::new(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)?,
+        );
+        self.readers.insert(
+            self.current_generation,
+            BufReader::new(File::open(&log_path)?),
+        );
+        Ok(())
+    }
+}
+
 pub type Result<T> = std::result::Result<T, KvError>;
 #[derive(Debug, Error)]
 pub enum KvError {
@@ -102,4 +201,19 @@ enum Command {
     Set { key: String, value: String },
 
     Rm { key: String },
+}
+
+struct LogPointer {
+    generation: u64,
+    offset: u64,
+    len: u64, //helps in compaction
+}
+impl From<(u64, Range<u64>)> for LogPointer {
+    fn from((generation, range): (u64, Range<u64>)) -> Self {
+        LogPointer {
+            generation,
+            offset: range.start,
+            len: range.end - range.start,
+        }
+    }
 }
