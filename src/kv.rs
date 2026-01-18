@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     ffi::OsStr,
-    fs::{File, OpenOptions, create_dir_all, read_dir},
-    io::{BufReader, BufWriter, Seek, SeekFrom, Write},
+    fs::{self, File, OpenOptions, create_dir_all, read_dir},
+    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     ops::Range,
     path::PathBuf,
 };
@@ -92,9 +92,12 @@ impl KvStore {
             self.stale_bytes += old_pointer.len;
         };
 
-        if end_pos > 1024 * 1024 {
+        if self.stale_bytes > 1024 * 1024 {
+            self.compact()?;
+        } else if end_pos > 1024 * 1024 {
             self.create_new_log()?;
         }
+
         Ok(())
     }
     pub fn remove(&mut self, key: String) -> Result<()> {
@@ -116,7 +119,7 @@ impl KvStore {
 
 impl KvStore {
     fn get_logs_sorted(path: &PathBuf) -> Result<Vec<u64>> {
-        let mut logs: Vec<u64> = read_dir(&path)?
+        let mut logs: Vec<u64> = read_dir(path)?
             .flat_map(|res| -> Result<PathBuf> { Ok(res?.path()) })
             .filter(|file| file.is_file() && file.extension() == Some("log".as_ref()))
             .flat_map(|file| {
@@ -177,6 +180,50 @@ impl KvStore {
             self.current_generation,
             BufReader::new(File::open(&log_path)?),
         );
+        Ok(())
+    }
+    //write everything new copy data and delete all the old
+    fn compact(&mut self) -> Result<()> {
+        let compaction_gen = self.current_generation + 1;
+        let log_path = self.path.join(format!("{}.log", compaction_gen));
+        let mut compaction_writer = BufWriter::new(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)?,
+        );
+
+        let mut new_pos = compaction_writer.stream_position()?;
+        for old_pointer in self.store.values_mut() {
+            let reader = self
+                .readers
+                .get_mut(&old_pointer.generation)
+                .expect("Should exist");
+            reader.seek(SeekFrom::Start(old_pointer.offset))?;
+            let mut entry_reader = reader.take(old_pointer.len);
+            io::copy(&mut entry_reader, &mut compaction_writer)?;
+            old_pointer.generation = compaction_gen;
+            old_pointer.offset = new_pos;
+            new_pos += old_pointer.len;
+        }
+        compaction_writer.flush()?;
+
+        let old_gens: Vec<u64> = self
+            .readers
+            .keys()
+            .filter(|&&key| key < compaction_gen)
+            .cloned()
+            .collect();
+
+        for old_gen in old_gens {
+            let log_path = self.path.join(format!("{}.log", old_gen));
+            self.readers.remove(&old_gen);
+            fs::remove_file(&log_path)?;
+        }
+        self.writer = compaction_writer;
+        self.readers
+            .insert(compaction_gen, BufReader::new(File::open(&log_path)?));
+        self.stale_bytes = 0;
         Ok(())
     }
 }
