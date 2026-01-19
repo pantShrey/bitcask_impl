@@ -8,7 +8,26 @@ use std::{
     ops::Range,
     path::PathBuf,
 };
-
+const COMPACTION_LIMIT: u64 = 1024 * 1024;
+const FILE_LIMIT: u64 = 1024 * 1024;
+/// A persistent key-value store.
+///
+/// `KvStore` maintains a log-structured file system for storage and an in-memory hash map
+/// for key indexing. It supports `set`, `get`, and `remove` operations.
+///
+/// # Examples
+///
+/// ```rust
+/// use kvs::KvStore;
+/// use tempfile::TempDir;
+///
+/// let temp_dir = TempDir::new().unwrap();
+/// let mut store = KvStore::open(temp_dir.path()).unwrap();
+///
+/// store.set("key".to_owned(), "value".to_owned()).unwrap();
+/// let val = store.get("key".to_owned()).unwrap();
+/// assert_eq!(val, Some("value".to_owned()));
+/// ```
 pub struct KvStore {
     store: HashMap<String, LogPointer>,
     writer: BufWriterPos<File>,
@@ -18,6 +37,18 @@ pub struct KvStore {
     stale_bytes: u64,
 }
 impl KvStore {
+    /// Opens a `KvStore` with the given path.
+    ///
+    /// This will create the directory if it does not exist and load the
+    /// existing data into memory.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - A path to a directory where the logs will be stored.
+    ///
+    /// # Errors
+    ///
+    /// Propagates I/O errors if the directory cannot be created or files cannot be opened.
     pub fn open(path: impl Into<PathBuf>) -> Result<KvStore> {
         let path = path.into();
         create_dir_all(&path)?;
@@ -53,6 +84,21 @@ impl KvStore {
             stale_bytes,
         })
     }
+    /// Gets the string value of a given string key.
+    ///
+    /// Returns `None` if the key does not exist.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// # use kvs::KvStore;
+    /// # use tempfile::TempDir;
+    /// # let temp_dir = TempDir::new().unwrap();
+    /// # let mut store = KvStore::open(temp_dir.path()).unwrap();
+    /// store.set("key".to_owned(), "value".to_owned()).unwrap();
+    /// assert_eq!(store.get("key".to_owned()).unwrap(), Some("value".to_owned()));
+    /// assert_eq!(store.get("unknown".to_owned()).unwrap(), None);
+    /// ```
     pub fn get(&mut self, key: String) -> Result<Option<String>> {
         let log_pointer = match self.store.get(&key) {
             Some(log_ptr) => log_ptr,
@@ -61,8 +107,7 @@ impl KvStore {
         let reader = self
             .readers
             .get_mut(&log_pointer.generation)
-            .ok_or(KvError::KeyNotFound)?;
-
+            .expect("Reader Should Exist");
         reader.seek(std::io::SeekFrom::Start(log_pointer.offset))?;
         let mut stream = serde_json::Deserializer::from_reader(reader).into_iter::<Command>();
         if let Some(result) = stream.next() {
@@ -75,6 +120,19 @@ impl KvStore {
             Ok(None)
         }
     }
+    /// Sets the value of a string key to a string.
+    ///
+    /// If the key already exists, the value will be overwritten.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// # use kvs::KvStore;
+    /// # use tempfile::TempDir;
+    /// # let temp_dir = TempDir::new().unwrap();
+    /// # let mut store = KvStore::open(temp_dir.path()).unwrap();
+    /// store.set("my_key".to_owned(), "my_value".to_owned()).unwrap();
+    /// ```
     pub fn set(&mut self, key: String, value: String) -> Result<()> {
         let cmd = Command::Set {
             key: key.clone(),
@@ -91,14 +149,30 @@ impl KvStore {
             self.stale_bytes += old_pointer.len;
         };
 
-        if self.stale_bytes > 1024 * 1024 {
+        if self.stale_bytes > COMPACTION_LIMIT {
             self.compact()?;
-        } else if end_pos > 1024 * 1024 {
+        } else if end_pos > FILE_LIMIT {
             self.create_new_log()?;
         }
 
         Ok(())
     }
+    /// Removes a given key.
+    ///
+    /// # Errors
+    ///
+    /// Returns `KvError::KeyNotFound` if the key does not exist.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// # use kvs::KvStore;
+    /// # use tempfile::TempDir;
+    /// # let temp_dir = TempDir::new().unwrap();
+    /// # let mut store = KvStore::open(temp_dir.path()).unwrap();
+    /// store.set("key".to_owned(), "value".to_owned()).unwrap();
+    /// store.remove("key".to_owned()).unwrap();
+    /// ```
     pub fn remove(&mut self, key: String) -> Result<()> {
         let cmd = Command::Rm { key: key.clone() };
         if self.store.contains_key(&key) {
@@ -250,6 +324,7 @@ impl From<(u64, Range<u64>)> for LogPointer {
         }
     }
 }
+//Faster Writes and Compaction without relying on stream_position to know position
 struct BufWriterPos<W: Write + Seek> {
     writer: BufWriter<W>,
     pos: u64,
