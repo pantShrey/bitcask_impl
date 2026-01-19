@@ -11,7 +11,7 @@ use thiserror::Error;
 
 pub struct KvStore {
     store: HashMap<String, LogPointer>,
-    writer: BufWriter<File>,
+    writer: BufWriterPos<File>,
     readers: HashMap<u64, BufReader<File>>,
     current_generation: u64,
     path: PathBuf,
@@ -33,13 +33,12 @@ impl KvStore {
         }
         let current_generation = *log_generations.last().unwrap_or(&1);
         let log_path = path.join(format!("{}.log", current_generation));
-        let mut writer = BufWriter::new(
+        let writer = BufWriterPos::new(
             OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&log_path)?,
-        );
-        writer.seek(SeekFrom::End(0))?;
+        )?;
         if let std::collections::hash_map::Entry::Vacant(e) = readers.entry(current_generation) {
             let reader = BufReader::new(File::open(&log_path)?);
             e.insert(reader);
@@ -81,10 +80,10 @@ impl KvStore {
             key: key.clone(),
             value: value.clone(),
         };
-        let offset = self.writer.stream_position()?;
+        let offset = self.writer.pos;
         serde_json::to_writer(&mut self.writer, &cmd)?;
         self.writer.flush()?;
-        let end_pos = self.writer.stream_position()?;
+        let end_pos = self.writer.pos;
         if let Some(old_pointer) = self
             .store
             .insert(key, (self.current_generation, (offset..end_pos)).into())
@@ -103,10 +102,10 @@ impl KvStore {
     pub fn remove(&mut self, key: String) -> Result<()> {
         let cmd = Command::Rm { key: key.clone() };
         if self.store.contains_key(&key) {
-            let init_pos = self.writer.stream_position()?;
+            let init_pos = self.writer.pos;
             serde_json::to_writer(&mut self.writer, &cmd)?;
             self.writer.flush()?;
-            let end_pos = self.writer.stream_position()?;
+            let end_pos = self.writer.pos;
             if let Some(old_pointer) = self.store.remove(&key) {
                 self.stale_bytes += old_pointer.len + end_pos - init_pos;
             }
@@ -170,12 +169,12 @@ impl KvStore {
     fn create_new_log(&mut self) -> Result<()> {
         self.current_generation += 1;
         let log_path = self.path.join(format!("{}.log", self.current_generation));
-        self.writer = BufWriter::new(
+        self.writer = BufWriterPos::new(
             OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&log_path)?,
-        );
+        )?;
         self.readers.insert(
             self.current_generation,
             BufReader::new(File::open(&log_path)?),
@@ -186,14 +185,13 @@ impl KvStore {
     fn compact(&mut self) -> Result<()> {
         let compaction_gen = self.current_generation + 1;
         let log_path = self.path.join(format!("{}.log", compaction_gen));
-        let mut compaction_writer = BufWriter::new(
+        let mut compaction_writer = BufWriterPos::new(
             OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&log_path)?,
-        );
+        )?;
 
-        let mut new_pos = compaction_writer.stream_position()?;
         for old_pointer in self.store.values_mut() {
             let reader = self
                 .readers
@@ -201,10 +199,11 @@ impl KvStore {
                 .expect("Should exist");
             reader.seek(SeekFrom::Start(old_pointer.offset))?;
             let mut entry_reader = reader.take(old_pointer.len);
-            io::copy(&mut entry_reader, &mut compaction_writer)?;
+
+            old_pointer.offset = compaction_writer.pos;
             old_pointer.generation = compaction_gen;
-            old_pointer.offset = new_pos;
-            new_pos += old_pointer.len;
+
+            io::copy(&mut entry_reader, &mut compaction_writer)?;
         }
         compaction_writer.flush()?;
 
@@ -220,6 +219,8 @@ impl KvStore {
             self.readers.remove(&old_gen);
             fs::remove_file(&log_path)?;
         }
+
+        self.current_generation = compaction_gen;
         self.writer = compaction_writer;
         self.readers
             .insert(compaction_gen, BufReader::new(File::open(&log_path)?));
@@ -262,5 +263,36 @@ impl From<(u64, Range<u64>)> for LogPointer {
             offset: range.start,
             len: range.end - range.start,
         }
+    }
+}
+struct BufWriterPos<W: Write + Seek> {
+    writer: BufWriter<W>,
+    pos: u64,
+}
+impl<W: Write + Seek> BufWriterPos<W> {
+    fn new(mut inner: W) -> Result<Self> {
+        let pos = inner.seek(SeekFrom::End(0))?;
+        Ok(BufWriterPos {
+            writer: BufWriter::new(inner),
+            pos,
+        })
+    }
+}
+
+impl<W: Write + Seek> Write for BufWriterPos<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let len = self.writer.write(buf)?;
+        self.pos += len as u64;
+        Ok(len)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+impl<W: Write + Seek> Seek for BufWriterPos<W> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.pos = self.writer.seek(pos)?;
+        Ok(self.pos)
     }
 }
