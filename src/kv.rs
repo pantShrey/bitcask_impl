@@ -1,3 +1,4 @@
+use crate::{KvError, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -7,7 +8,6 @@ use std::{
     ops::Range,
     path::PathBuf,
 };
-use thiserror::Error;
 
 pub struct KvStore {
     store: HashMap<String, LogPointer>,
@@ -229,21 +229,6 @@ impl KvStore {
     }
 }
 
-pub type Result<T> = std::result::Result<T, KvError>;
-#[derive(Debug, Error)]
-pub enum KvError {
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
-
-    #[error(transparent)]
-    Serde(#[from] serde_json::Error),
-
-    #[error("key not found")]
-    KeyNotFound,
-
-    #[error("unexpected command type")]
-    UnexpectedCommandType,
-}
 #[derive(Serialize, Deserialize)]
 enum Command {
     Set { key: String, value: String },
